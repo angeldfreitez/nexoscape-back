@@ -100,10 +100,35 @@ export class AdminInvitations {
     private readonly passwordPolicy: NewPasswordPolicy,
   ) {}
 
-  async send(
+  // The company change has committed. A delivery failure must not undo it.
+  async sendInitial(companyId: string, actor: CompanyEventActor) {
+    try {
+      await this.deliver(companyId, actor, undefined, true);
+      return 'sent' as const;
+    } catch (error) {
+      if (
+        error instanceof InvitationProblem &&
+        [
+          'administrator_already_assigned',
+          'invitation_already_sent',
+          'company_disabled',
+        ].includes(error.reason)
+      ) {
+        return 'skipped' as const;
+      }
+      return 'failed' as const;
+    }
+  }
+
+  send(companyId: string, actor: CompanyEventActor, replacementEmail?: string) {
+    return this.deliver(companyId, actor, replacementEmail, false);
+  }
+
+  private async deliver(
     companyId: string,
     actor: CompanyEventActor,
-    replacementEmail?: string,
+    replacementEmail: string | undefined,
+    initialOnly: boolean,
   ): Promise<{ expiresAt: Date }> {
     this.ensureEnabled();
     return this.data.forCompany(companyId, async (db) => {
@@ -111,6 +136,9 @@ export class AdminInvitations {
       if (!company) throw new InvitationProblem('company_not_found');
       if (company.disabled) throw new InvitationProblem('company_disabled');
 
+      if (initialOnly && company.hasAdmin) {
+        throw new InvitationProblem('administrator_already_assigned');
+      }
       const current = await db.current(companyId);
       const email =
         replacementEmail ??

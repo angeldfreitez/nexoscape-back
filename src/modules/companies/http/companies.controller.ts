@@ -5,7 +5,6 @@ import {
   Body,
   Controller,
   Get,
-  HttpCode,
   Patch,
   Inject,
   NotFoundException,
@@ -17,7 +16,6 @@ import {
 import { z } from 'zod';
 import { CompanyAvailability } from '../application/company-availability.js';
 import { ManageCompanies } from '../application/manage-companies.js';
-import type { Company } from '../domain/company.js';
 import { AdminInvitations } from '../application/admin-invitations.js';
 import { invitationResponse } from './invitation-response.js';
 import type { AuthenticatedRequest } from '../../identity/http/session.guard.js';
@@ -38,16 +36,6 @@ const companyInput = z.strictObject({
   name: z.string().trim().min(1).max(120),
   initialAdminEmail: z.string().trim().toLowerCase().pipe(z.email().max(254)),
 });
-
-function view(company: Company) {
-  return {
-    ...company,
-    linkedUsers: 0,
-    initialAdminStatus: 'pending' as const,
-    status: 'pending_access' as const,
-    invitedAdminEmail: null,
-  };
-}
 
 @Controller('companies')
 @UseGuards(FounderGuard)
@@ -108,7 +96,6 @@ export class CompaniesController {
   }
 
   @Patch(':id/status')
-  @HttpCode(204)
   async setAvailability(
     @Param('id', new ParseUUIDPipe()) id: string,
     @Body() body: unknown,
@@ -116,7 +103,7 @@ export class CompaniesController {
   ) {
     const parsed = companyStatus.safeParse(body);
     if (!parsed.success) throw new BadRequestException('invalid_input');
-    await invitationResponse(() =>
+    return invitationResponse(() =>
       this.availability.set(id, parsed.data.active, request.identityUser),
     );
   }
@@ -125,10 +112,6 @@ export class CompaniesController {
   async create(@Body() body: unknown, @Req() request: AuthenticatedRequest) {
     const parsed = companyInput.safeParse(body);
     if (!parsed.success) throw new BadRequestException('invalid_input');
-    return {
-      company: view(
-        await this.companies.create(parsed.data, request.identityUser),
-      ),
-    };
+    return this.companies.create(parsed.data, request.identityUser);
   }
 }

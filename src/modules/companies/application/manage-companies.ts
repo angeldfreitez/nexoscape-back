@@ -18,8 +18,13 @@ export interface CompanyRegistry {
   create(details: CompanyDetails, actor: CompanyEventActor): Promise<Company>;
 }
 
+import type { AdminInvitations } from './admin-invitations.js';
+
 export class ManageCompanies {
-  constructor(private readonly registry: CompanyRegistry) {}
+  constructor(
+    private readonly registry: CompanyRegistry,
+    private readonly invitations: AdminInvitations,
+  ) {}
 
   list(): Promise<CompanySummary[]> {
     return this.registry.list();
@@ -37,7 +42,11 @@ export class ManageCompanies {
     return this.registry.activity(id, before);
   }
 
-  create(details: CompanyDetails, actor: CompanyEventActor): Promise<Company> {
-    return this.registry.create(details, actor);
+  async create(details: CompanyDetails, actor: CompanyEventActor) {
+    const created = await this.registry.create(details, actor);
+    const invitation = await this.invitations.sendInitial(created.id, actor);
+    const company = await this.registry.find(created.id);
+    if (!company) throw new Error('Registered company not found');
+    return { company, invitation };
   }
 }

@@ -32,8 +32,9 @@ import { TypeormCompanyRegistry } from './infrastructure/typeorm-company-registr
     FounderGuard,
     {
       provide: CompanyAvailability,
-      inject: [INVITATION_DATA],
-      useFactory: (data: InvitationData) => new CompanyAvailability(data),
+      inject: [INVITATION_DATA, AdminInvitations],
+      useFactory: (data: InvitationData, invitations: AdminInvitations) =>
+        new CompanyAvailability(data, invitations),
     },
     {
       provide: INVITATION_DATA,
@@ -61,9 +62,15 @@ import { TypeormCompanyRegistry } from './infrastructure/typeorm-company-registr
     },
     {
       provide: ManageCompanies,
-      inject: [getRepositoryToken(CompanyEntity)],
-      useFactory: (repository: Repository<CompanyEntity>) =>
-        new ManageCompanies(new TypeormCompanyRegistry(repository)),
+      inject: [getRepositoryToken(CompanyEntity), AdminInvitations],
+      useFactory: (
+        repository: Repository<CompanyEntity>,
+        invitations: AdminInvitations,
+      ) =>
+        new ManageCompanies(
+          new TypeormCompanyRegistry(repository),
+          invitations,
+        ),
     },
   ],
 })

@@ -44,7 +44,7 @@ let simulateMailFault = false;
 beforeAll(async () => {
   database = await createDataSource(url).initialize();
   await database.runMigrations({ transaction: 'all' });
-  await database.query(`TRUNCATE identity_sessions, identity_users, companies,
+  await database.query(`TRUNCATE identity_profiles, identity_sessions, identity_users, companies,
       company_admin_invitations, company_memberships, company_events`);
   await database.query(
     `INSERT INTO identity_users (id,email,password_hash,platform_founder)
@@ -336,13 +336,13 @@ describe('Founder company registry', () => {
       id: response.body.company.id as string,
       name: 'Empresa de prueba',
       initialAdminEmail: 'admin@example.invalid',
-      initialAdminStatus: 'pending',
+      initialAdminStatus: 'invited',
       linkedUsers: 0,
-      status: 'pending_access',
-      invitedAdminEmail: null,
+      status: 'awaiting_acceptance',
+      invitedAdminEmail: 'admin@example.invalid',
     };
     expect(company.id).toMatch(/^[0-9a-f-]{36}$/);
-    expect(response.body).toEqual({ company });
+    expect(response.body).toEqual({ company, invitation: 'sent' });
     await (
       await signedIn(founderEmail)
     ).agent
@@ -413,7 +413,11 @@ describe('Local administrator invitation workflow', () => {
       .set('x-csrf-token', founder.token)
       .send({ name: 'Empresa sintética', initialAdminEmail: admin })
       .expect(201);
+    expect(response.body.invitation).toBe(
+      simulateMailFault ? 'failed' : 'sent',
+    );
     return {
+      token: simulateMailFault ? '' : await receivedToken(admin),
       founder,
       companyId: response.body.company.id as string,
     };
@@ -430,7 +434,6 @@ describe('Local administrator invitation workflow', () => {
     const { founder, companyId } = await newCompany(email);
     const invited = await signedIn();
     await post(invited, invitePath(companyId)).expect(403);
-    await post(founder, invitePath(companyId)).expect(201);
     await post(founder, invitePath(companyId)).expect(409);
     const token = await receivedToken(email);
     const rows = (await database.query(
@@ -484,7 +487,6 @@ describe('Local administrator invitation workflow', () => {
   it('creates a missing account atomically and accepts only one concurrent request', async () => {
     const recipient = 'new-admin@example.invalid';
     const { founder, companyId } = await newCompany(recipient);
-    await post(founder, invitePath(companyId)).expect(201);
     const token = await receivedToken(recipient);
     const first = await anonymous();
     const invalid = await post(first, acceptPath)
@@ -517,7 +519,6 @@ describe('Local administrator invitation workflow', () => {
   it('does not grant access after expiry and rotating a link invalidates the old one', async () => {
     const recipient = 'expired-admin@example.invalid';
     const { founder, companyId } = await newCompany(recipient);
-    await post(founder, invitePath(companyId)).expect(201);
     const token = await receivedToken(recipient);
     await database.query(
       `UPDATE company_admin_invitations SET expires_at = '2000-01-01'
@@ -531,10 +532,10 @@ describe('Local administrator invitation workflow', () => {
   });
 
   it('rolls back the invitation if SMTP fails and supports retry', async () => {
+    simulateMailFault = true;
     const { founder, companyId } = await newCompany(
       'retry-admin@example.invalid',
     );
-    simulateMailFault = true;
     try {
       await post(founder, invitePath(companyId)).expect(503);
     } finally {
@@ -572,20 +573,16 @@ describe('Local administrator invitation workflow', () => {
   }
 
   it('disables access without deleting memberships, revokes pending links and restores access only', async () => {
-    const { founder, companyId } = await newCompany(email);
+    const { founder, companyId, token: initialToken } = await newCompany(email);
     const currentAdmin = await signedIn();
     const unaffected = await newCompany(email);
-    await post(unaffected.founder, invitePath(unaffected.companyId)).expect(
-      201,
-    );
     await post(currentAdmin, acceptPath)
       .send({ token: await receivedToken(email), password })
       .expect(200);
     const recipient = 'suspended-target@example.invalid';
     const transferPath = `/api/companies/${companyId}/admin-transfer`;
 
-    await post(founder, invitePath(companyId)).expect(201);
-    const initial = await receivedToken(email);
+    const initial = initialToken;
     await post(currentAdmin, acceptPath)
       .send({ token: initial, password })
       .expect(200);
@@ -593,7 +590,7 @@ describe('Local administrator invitation workflow', () => {
     const pending = await receivedToken(recipient);
 
     await setAvailability(currentAdmin, companyId, false).expect(403);
-    await setAvailability(founder, companyId, false).expect(204);
+    await setAvailability(founder, companyId, false).expect(200);
     await currentAdmin.agent.get('/api/auth/me').expect(200);
     const hidden = await currentAdmin.agent
       .get('/api/my-companies')
@@ -613,7 +610,7 @@ describe('Local administrator invitation workflow', () => {
     const receiver = await anonymous();
     await post(receiver, previewPath).send({ token: pending }).expect(410);
 
-    await setAvailability(founder, companyId, true).expect(204);
+    await setAvailability(founder, companyId, true).expect(200);
     const restored = await currentAdmin.agent
       .get('/api/my-companies')
       .expect(200);
@@ -635,20 +632,16 @@ describe('Local administrator invitation workflow', () => {
   });
 
   it('transfers only that company after acceptance, preserving the previous account and other memberships', async () => {
-    const { founder, companyId } = await newCompany(email);
+    const { founder, companyId, token: initialToken } = await newCompany(email);
     const former = await signedIn();
     const unaffected = await newCompany(email);
-    await post(unaffected.founder, invitePath(unaffected.companyId)).expect(
-      201,
-    );
     await post(former, acceptPath)
       .send({ token: await receivedToken(email), password })
       .expect(200);
     const replacement = 'replacement-admin@example.invalid';
     const path = `/api/companies/${companyId}/admin-transfer`;
-    await post(founder, invitePath(companyId)).expect(201);
     await post(former, acceptPath)
-      .send({ token: await receivedToken(email), password })
+      .send({ token: initialToken, password })
       .expect(200);
     const formerBefore = await former.agent
       .get('/api/my-companies')
@@ -705,7 +698,6 @@ describe('Local administrator invitation workflow', () => {
     const original = 'original-recipient@example.invalid';
     const replacement = 'updated-recipient@example.invalid';
     const { founder, companyId } = await newCompany(original);
-    await post(founder, invitePath(companyId)).expect(201);
     await post(founder, `/api/companies/${companyId}/admin-transfer`)
       .send({ email: replacement })
       .expect(201);
@@ -727,12 +719,11 @@ describe('Local administrator invitation workflow', () => {
     await founder.agent.get('/api/companies/not-a-uuid').expect(400);
     await founder.agent.get(`/api/companies/${randomUUID()}`).expect(404);
 
-    await post(founder, invitePath(companyId)).expect(201);
     const receiver = await anonymous();
     await post(receiver, acceptPath)
       .send({ token: await receivedToken(recipient), password })
       .expect(200);
-    await setAvailability(founder, companyId, false).expect(204);
+    await setAvailability(founder, companyId, false).expect(200);
     const stored = await founder.agent.get(detail).expect(200);
     expect(stored.body.company).toMatchObject({
       id: companyId,
@@ -753,8 +744,6 @@ describe('Local administrator invitation workflow', () => {
       .get(activityPath + '?before=9223372036854775808')
       .expect(400);
 
-    await checkCompany(founder, companyId, { status: 'pending_access' });
-    await post(founder, invitePath(companyId)).expect(201);
     await checkCompany(founder, companyId, { status: 'awaiting_acceptance' });
     const receiver = await anonymous();
     await post(receiver, acceptPath)
@@ -770,14 +759,17 @@ describe('Local administrator invitation workflow', () => {
       initialAdminStatus: 'invited',
     });
 
-    await setAvailability(founder, companyId, false).expect(204);
-    await setAvailability(founder, companyId, false).expect(204);
+    await setAvailability(founder, companyId, false).expect(200);
+    await setAvailability(founder, companyId, false).expect(200);
     await checkCompany(founder, companyId, { status: 'disabled' });
-    await setAvailability(founder, companyId, true).expect(204);
+    await setAvailability(founder, companyId, true).expect(200);
     await checkCompany(founder, companyId, { status: 'active' });
 
     const result = await founder.agent.get(activityPath).expect(200);
-    const events = result.body.events as {
+    const remaining = await founder.agent
+      .get(activityPath + '?before=' + result.body.nextCursor)
+      .expect(200);
+    const events = [...result.body.events, ...remaining.body.events] as {
       kind: string;
       actorEmail: string;
       occurredAt: string;
@@ -796,34 +788,51 @@ describe('Local administrator invitation workflow', () => {
     expect(
       events.every((item) => !Number.isNaN(Date.parse(item.occurredAt))),
     ).toBe(true);
-    expect(result.body.nextCursor).toBeNull();
+    expect(remaining.body.nextCursor).toBeNull();
     expect(JSON.stringify(result.body)).not.toContain('token_hash');
+  });
+
+  it('reinvites only on actual reactivation without an administrator', async () => {
+    const recipient = 'reactivate@example.invalid';
+    const { founder, companyId, token } = await newCompany(recipient);
+    await setAvailability(founder, companyId, false).expect(200, {
+      invitation: 'skipped',
+    });
+    await setAvailability(founder, companyId, true).expect(200, {
+      invitation: 'sent',
+    });
+    const renewed = await receivedToken(recipient);
+    expect(renewed).not.toBe(token);
+    await setAvailability(founder, companyId, true).expect(200, {
+      invitation: 'skipped',
+    });
+    await post(founder, invitePath(companyId)).expect(409);
   });
 
   it('pages only the selected company’s audit history without duplicates', async () => {
     const { founder, companyId } = await newCompany('archive@example.invalid');
     const other = await newCompany('other-audit@example.invalid');
-    for (let step = 0; step < 31; step++) {
-      await setAvailability(founder, companyId, step % 2 !== 0).expect(204);
+    for (let step = 0; step < 3; step++) {
+      await setAvailability(founder, companyId, step % 2 !== 0).expect(200);
     }
     const url = `/api/companies/${companyId}/activity`;
     const first = await founder.agent.get(url).expect(200);
-    expect(first.body.events).toHaveLength(30);
+    expect(first.body.events).toHaveLength(5);
     expect(typeof first.body.nextCursor).toBe('string');
     const second = await founder.agent
       .get(url + '?before=' + first.body.nextCursor)
       .expect(200);
-    expect(second.body.events).toHaveLength(2);
-    expect(second.body.events[1]?.kind).toBe('company_created');
+    expect(second.body.events).toHaveLength(3);
+    expect(second.body.events[2]?.kind).toBe('company_created');
     expect(second.body.nextCursor).toBeNull();
     const seen = [...first.body.events, ...second.body.events].map(
       (entry: { id: string }) => entry.id,
     );
-    expect(new Set(seen).size).toBe(32);
+    expect(new Set(seen).size).toBe(8);
     const separate = await founder.agent
       .get(`/api/companies/${other.companyId}/activity`)
       .expect(200);
-    expect(separate.body.events).toHaveLength(1);
+    expect(separate.body.events).toHaveLength(2);
     expect(seen).not.toContain(separate.body.events[0].id);
   });
   it('keeps the session when another company is active and rejects the suspended workspace', async () => {
@@ -831,9 +840,8 @@ describe('Local administrator invitation workflow', () => {
     const second = await newCompany(email);
     const currentAdmin = await signedIn();
     for (const entry of [first, second]) {
-      await post(entry.founder, invitePath(entry.companyId)).expect(201);
       await post(currentAdmin, acceptPath)
-        .send({ token: await receivedToken(email), password })
+        .send({ token: entry.token, password })
         .expect(200);
     }
     const firstAccess = `/api/my-companies/${first.companyId}/access`;
@@ -845,12 +853,12 @@ describe('Local administrator invitation workflow', () => {
     await currentAdmin.agent.get(firstAccess + '?version=0').expect(204);
     await currentAdmin.agent.get(secondAccess + '?version=0').expect(204);
 
-    await setAvailability(first.founder, first.companyId, false).expect(204);
+    await setAvailability(first.founder, first.companyId, false).expect(200);
     await currentAdmin.agent.get(firstAccess + '?version=0').expect(403);
     await currentAdmin.agent.get('/api/auth/me').expect(200);
     await currentAdmin.agent.get(secondAccess + '?version=0').expect(204);
 
-    await setAvailability(first.founder, first.companyId, true).expect(204);
+    await setAvailability(first.founder, first.companyId, true).expect(200);
     await currentAdmin.agent.get(firstAccess + '?version=0').expect(403);
     const available = await currentAdmin.agent
       .get('/api/my-companies')
@@ -869,7 +877,6 @@ describe('Local administrator invitation workflow', () => {
   it('revokes every session and rejects a new login when the only company is disabled', async () => {
     const recipient = 'only-disabled-company@example.invalid';
     const { founder, companyId } = await newCompany(recipient);
-    await post(founder, invitePath(companyId)).expect(201);
     const receiver = await anonymous();
     await post(receiver, acceptPath)
       .send({ token: await receivedToken(recipient), password })
@@ -877,7 +884,7 @@ describe('Local administrator invitation workflow', () => {
     const first = await signedIn(recipient);
     const second = await signedIn(recipient);
 
-    await setAvailability(founder, companyId, false).expect(204);
+    await setAvailability(founder, companyId, false).expect(200);
     await first.agent.get('/api/auth/me').expect(401);
     await second.agent.get('/api/my-companies').expect(401);
     await founder.agent.get('/api/auth/me').expect(200);
@@ -886,7 +893,7 @@ describe('Local administrator invitation workflow', () => {
       .send({ email: recipient, password })
       .expect(401);
 
-    await setAvailability(founder, companyId, true).expect(204);
+    await setAvailability(founder, companyId, true).expect(200);
     await first.agent.get('/api/auth/me').expect(401);
     await second.agent.get('/api/auth/me').expect(401);
     const fresh = await signedIn(recipient);
@@ -897,8 +904,7 @@ describe('Local administrator invitation workflow', () => {
     const first = await newCompany(recipient);
     const second = await newCompany(recipient);
     const receiver = await anonymous();
-    await post(first.founder, invitePath(first.companyId)).expect(201);
-    const firstToken = await receivedToken(recipient);
+    const firstToken = first.token;
     const initial = await post(receiver, previewPath)
       .send({ token: firstToken })
       .expect(200);
@@ -910,12 +916,11 @@ describe('Local administrator invitation workflow', () => {
       .send({ token: firstToken, password, mode: 'new' })
       .expect(200);
 
-    await setAvailability(first.founder, first.companyId, false).expect(204);
+    await setAvailability(first.founder, first.companyId, false).expect(200);
     await post(receiver, '/api/auth/login')
       .send({ email: recipient, password })
       .expect(401);
-    await post(second.founder, invitePath(second.companyId)).expect(201);
-    const token = await receivedToken(recipient);
+    const token = second.token;
     const preview = await post(receiver, previewPath)
       .send({ token })
       .expect(200);
@@ -947,25 +952,86 @@ describe('Local administrator invitation workflow', () => {
     const recipient = 'parallel-suspension@example.invalid';
     const first = await newCompany(recipient);
     const second = await newCompany(recipient);
-    await post(first.founder, invitePath(first.companyId)).expect(201);
     const receiver = await anonymous();
     await post(receiver, acceptPath)
-      .send({ token: await receivedToken(recipient), password })
+      .send({ token: first.token, password })
       .expect(200);
     const member = await signedIn(recipient);
-    await post(second.founder, invitePath(second.companyId)).expect(201);
     await post(member, acceptPath)
-      .send({ token: await receivedToken(recipient), password })
+      .send({ token: second.token, password })
       .expect(200);
 
     await Promise.all([
-      setAvailability(first.founder, first.companyId, false).expect(204),
-      setAvailability(second.founder, second.companyId, false).expect(204),
+      setAvailability(first.founder, first.companyId, false).expect(200),
+      setAvailability(second.founder, second.companyId, false).expect(200),
     ]);
     await member.agent.get('/api/auth/me').expect(401);
-    await setAvailability(first.founder, first.companyId, true).expect(204);
+    await setAvailability(first.founder, first.companyId, true).expect(200);
     await member.agent.get('/api/auth/me').expect(401);
     const newSession = await signedIn(recipient);
     await newSession.agent.get('/api/auth/me').expect(200);
+  });
+});
+
+describe('Personal account profile', () => {
+  const path = '/api/auth/profile';
+  const me = '/api/auth/me?profile=true';
+  const profile = {
+    firstName: 'Ana',
+    lastName: 'Pérez',
+    avatar: Buffer.alloc(49152, 127).toString('base64'),
+  };
+
+  it('requires session, CSRF and valid pixels; rejects identity changes', async () => {
+    await request(server).get(me).expect(401);
+    const guest = await anonymous();
+    await guest.agent
+      .put(path)
+      .set('Origin', origin)
+      .set('x-csrf-token', guest.token)
+      .send(profile)
+      .expect(401);
+    const client = await signedIn();
+    await client.agent
+      .put(path)
+      .set('Origin', origin)
+      .send(profile)
+      .expect(403);
+    for (const invalid of [
+      { firstName: '  ' },
+      { lastName: 'x'.repeat(81) },
+      { avatar: 'bad' },
+      { email: founderEmail },
+      { userId: 'other' },
+    ]) {
+      await client.agent
+        .put(path)
+        .set('Origin', origin)
+        .set('x-csrf-token', client.token)
+        .send({ ...profile, ...invalid })
+        .expect(400);
+    }
+  });
+
+  it('persists only for the signed-in account and removes the avatar', async () => {
+    const client = await signedIn();
+    const save = (avatar: string | null) =>
+      client.agent
+        .put(path)
+        .set('Origin', origin)
+        .set('x-csrf-token', client.token)
+        .send({ ...profile, firstName: ' Ana ', avatar });
+    await save(profile.avatar).expect(200, { profile });
+    const fresh = await signedIn();
+    expect((await fresh.agent.get(me).expect(200)).body.profile).toEqual(
+      profile,
+    );
+    expect((await fresh.agent.get('/api/auth/me')).body).not.toHaveProperty(
+      'profile',
+    );
+    const other = await signedIn(founderEmail);
+    expect((await other.agent.get(me)).body.profile).toBeNull();
+    await save(null).expect(200);
+    expect((await fresh.agent.get(me)).body.profile.avatar).toBeNull();
   });
 });

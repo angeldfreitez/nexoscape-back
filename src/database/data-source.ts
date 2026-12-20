@@ -14,6 +14,8 @@ import { CompanyActivity1795737600000 } from './migrations/1795737600000-company
 
 import { CompanySessionRevocation1795824000000 } from './migrations/1795824000000-company-session-revocation.js';
 
+import { AccountProfiles1797811200000 } from './migrations/1797811200000-account-profiles.js';
+
 export function createDataSource(url: string): DataSource {
   return new DataSource({
     type: 'postgres',
@@ -26,6 +28,7 @@ export function createDataSource(url: string): DataSource {
       CompanyOperations1795651200000,
       CompanyActivity1795737600000,
       CompanySessionRevocation1795824000000,
+      AccountProfiles1797811200000,
     ],
     synchronize: false,
     migrationsRun: false,

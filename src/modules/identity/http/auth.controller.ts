@@ -6,6 +6,8 @@ import {
   HttpCode,
   Inject,
   Post,
+  Put,
+  Query,
   Req,
   Res,
   UnauthorizedException,
@@ -31,6 +33,24 @@ import {
 } from '../infrastructure/sessions/session-types.js';
 import { SessionGuard, type AuthenticatedRequest } from './session.guard.js';
 
+import { AccountProfiles } from '../application/ports/account-profiles.js';
+
+const name = z
+  .string()
+  .trim()
+  .min(1)
+  .max(80)
+  .regex(/^[^\p{Cc}\p{Cs}\p{Zl}\p{Zp}]+$/u);
+const profileSchema = z.strictObject({
+  firstName: name,
+  lastName: name,
+  avatar: z
+    .string()
+    .length(65536)
+    .regex(/^[A-Za-z0-9+/]+$/)
+    .nullable(),
+});
+
 const loginSchema = z
   .object({
     email: z
@@ -52,6 +72,7 @@ const loginSchema = z
 @Controller('auth')
 export class AuthController {
   constructor(
+    @Inject(AccountProfiles) private readonly profiles: AccountProfiles,
     @Inject(Authenticate) private readonly authenticate: Authenticate,
     @Inject(SESSION_ACCESS) private readonly access: SessionAccess,
   ) {}
@@ -95,8 +116,25 @@ export class AuthController {
   @Get('me')
   @Throttle({ default: { limit: 240, ttl: 60000 } })
   @UseGuards(SessionGuard)
-  me(@Req() request: AuthenticatedRequest) {
-    return { user: request.identityUser };
+  async me(
+    @Req() request: AuthenticatedRequest,
+    @Query('profile') include: unknown,
+  ) {
+    const user = request.identityUser;
+    if (include !== 'true') return { user };
+    return { user, profile: await this.profiles.find(user.id) };
+  }
+
+  @Put('profile')
+  @UseGuards(SessionGuard)
+  async saveProfile(
+    @Req() request: AuthenticatedRequest,
+    @Body() body: unknown,
+  ) {
+    const parsed = profileSchema.safeParse(body);
+    if (!parsed.success) throw new BadRequestException('invalid_profile');
+    await this.profiles.save(request.identityUser.id, parsed.data);
+    return { profile: parsed.data };
   }
 
   @Post('logout')

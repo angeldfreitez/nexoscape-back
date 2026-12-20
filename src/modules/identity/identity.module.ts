@@ -21,12 +21,20 @@ import { SESSION_ACCESS } from './application/ports/session-access.js';
 import { TypeormSessionAccess } from './infrastructure/sessions/typeorm-session-access.js';
 import { SessionGuard } from './http/session.guard.js';
 
+import { AccountProfiles } from './application/ports/account-profiles.js';
+import { TypeormAccountProfiles } from './infrastructure/persistence/typeorm-account-profiles.js';
+
 @Module({
   imports: [TypeOrmModule.forFeature([UserEntity])],
   controllers: [AuthController],
   exports: [SessionGuard, PASSWORD_HASHER, NewPasswordPolicy],
   providers: [
     SessionGuard,
+    {
+      provide: AccountProfiles,
+      inject: [DataSource],
+      useFactory: (db: DataSource) => new TypeormAccountProfiles(db),
+    },
     {
       provide: SESSION_ACCESS,
       inject: [DataSource],

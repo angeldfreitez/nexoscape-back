@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "NexoScape local API",
-    "version": "0.5.4",
+    "version": "0.6.0",
     "description": "Cookie-based session. No public registration. Admin invitations are restricted to the local Mailpit setup."
   },
   "servers": [
@@ -72,7 +72,7 @@
             "type": "string",
             "format": "email",
             "maxLength": 254,
-            "description": "Normalized and stored as an intended contact only; no account or invitation is created."
+            "description": "Normalized and stored as an intended contact only; an invitation is attempted after registration, without creating an account."
           }
         }
       },
@@ -103,7 +103,7 @@
             "type": "string",
             "format": "email",
             "maxLength": 254,
-            "description": "Normalized and stored as an intended contact only; no account or invitation is created."
+            "description": "Normalized and stored as an intended contact only; an invitation is attempted after registration, without creating an account."
           },
           "initialAdminStatus": {
             "type": "string",
@@ -127,6 +127,30 @@
             "type": ["string", "null"],
             "format": "email",
             "description": "Pending or last non-accepted target; does not replace the current administrator until acceptance."
+          }
+        }
+      },
+      "AccountProfile": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["firstName", "lastName", "avatar"],
+        "properties": {
+          "firstName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "lastName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "avatar": {
+            "description": "128x128 RGB pixels in base64; null removes the photo.",
+            "type": ["string", "null"],
+            "minLength": 65536,
+            "maxLength": 65536,
+            "pattern": "^[A-Za-z0-9+/]+$"
           }
         }
       }
@@ -247,6 +271,16 @@
                   "properties": {
                     "user": {
                       "$ref": "#/components/schemas/User"
+                    },
+                    "profile": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/AccountProfile"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   }
                 }
@@ -259,7 +293,17 @@
           "429": {
             "description": "Request limit exceeded"
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "profile",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ]
       }
     },
     "/auth/logout": {
@@ -389,15 +433,19 @@
         },
         "responses": {
           "201": {
-            "description": "Company created with administrator pending",
+            "description": "Company persisted independently of invitation delivery",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["company"],
+                  "required": ["company", "invitation"],
                   "properties": {
                     "company": {
                       "$ref": "#/components/schemas/Company"
+                    },
+                    "invitation": {
+                      "type": "string",
+                      "enum": ["sent", "skipped", "failed"]
                     }
                   }
                 }
@@ -641,7 +689,7 @@
                   "password": {
                     "type": "string",
                     "maxLength": 1024,
-                    "description": "For existing accounts, the current password. For new accounts: 15\u2013128 Unicode code points after NFC; spaces are preserved. The server rejects common or known compromised values using a local blocklist.",
+                    "description": "For existing accounts, the current password. For new accounts: 15–128 Unicode code points after NFC; spaces are preserved. The server rejects common or known compromised values using a local blocklist.",
                     "writeOnly": true
                   }
                 }
@@ -907,9 +955,6 @@
           }
         },
         "responses": {
-          "204": {
-            "description": "State changed or already in the requested state"
-          },
           "400": {
             "description": "Invalid body or identifier"
           },
@@ -921,6 +966,23 @@
           },
           "404": {
             "description": "Company not found"
+          },
+          "200": {
+            "description": "Only actual reactivation without administrator triggers delivery",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["invitation"],
+                  "properties": {
+                    "invitation": {
+                      "type": "string",
+                      "enum": ["sent", "skipped", "failed"]
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -983,7 +1045,7 @@
     "/companies/{id}/activity": {
       "get": {
         "operationId": "getCompanyActivity",
-        "description": "Founder only. Returns recorded events for this company, newest first, 30 per page. Earlier events are not reconstructed.",
+        "description": "Founder only. Returns recorded events for this company, newest first, 5 per page. Earlier events are not reconstructed.",
         "security": [
           {
             "sessionCookie": []
@@ -1139,6 +1201,76 @@
           },
           "429": {
             "description": "Rate limit exceeded"
+          }
+        }
+      }
+    },
+    "/auth/profile": {
+      "put": {
+        "operationId": "saveOwnProfile",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Must equal configured APP_ORIGIN."
+          },
+          {
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf in the same cookie session."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountProfile"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current session account updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["profile"],
+                  "properties": {
+                    "profile": {
+                      "$ref": "#/components/schemas/AccountProfile"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid profile"
+          },
+          "401": {
+            "description": "Missing, expired or revoked session, or an account no longer eligible. Suspension revokes sessions of members with no remaining active company."
+          },
+          "403": {
+            "description": "Origin or CSRF rejected"
+          },
+          "429": {
+            "description": "Request limit exceeded"
           }
         }
       }

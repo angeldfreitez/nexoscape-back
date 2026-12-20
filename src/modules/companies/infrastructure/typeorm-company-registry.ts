@@ -16,7 +16,7 @@ import type {
 } from '../domain/company-event.js';
 import { recordCompanyEvent } from './company-events.js';
 
-const ACTIVITY_PAGE_SIZE = 30;
+const ACTIVITY_PAGE_SIZE = 5;
 
 const companySummary = `
       SELECT c.id, c.name, c.initial_admin_email AS "initialAdminEmail",
